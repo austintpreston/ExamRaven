@@ -1,0 +1,31 @@
+{
+  "course": "Sample Course (replace me)",
+  "topics": [
+    { "id": "t01", "title": "Supply and Demand", "weight": { "lecture": 3, "quiz": 3 },
+      "summary": "Price adjusts until quantity supplied equals quantity demanded.",
+      "keyPoints": ["Demand slopes down, supply slopes up", "Equilibrium is where the curves cross", "Shifts vs movements along a curve"],
+      "microLesson": { "text": "A change in price moves you ALONG a curve. A change in anything else (income, input costs, tastes) SHIFTS the whole curve.", "source": "Textbook ch.3 / Lecture 2" } },
+    { "id": "t02", "title": "Elasticity", "weight": { "lecture": 2, "quiz": 1 },
+      "summary": "Elasticity measures how strongly quantity responds to a change in price.",
+      "keyPoints": ["Elastic means |E| > 1", "Inelastic means |E| < 1", "Total revenue rises with price only when demand is inelastic"] }
+  ],
+  "cards": [
+    { "id": "c101", "topicId": "t01", "front": "What is the difference between a shift of demand and a movement along it?", "back": "A price change moves along the curve; any non-price determinant shifts the curve." },
+    { "id": "c102", "topicId": "t01", "front": "What happens to price if supply rises and demand is unchanged?", "back": "Equilibrium price falls and quantity rises." },
+    { "id": "c201", "topicId": "t02", "front": "If demand is inelastic and price rises, what happens to total revenue?", "back": "It rises." }
+  ],
+  "questions": [
+    { "id": "q201", "topicId": "t01", "difficulty": 3,
+      "stem": "Which event shifts the demand curve for coffee to the right?",
+      "choices": ["A fall in the price of coffee", "A rise in consumer income (coffee is a normal good)", "A fall in the cost of coffee beans", "A new coffee-growing technology"],
+      "answer": 1, "explanation": "Income is a non-price determinant of demand. The other options are price movements or supply-side changes." },
+    { "id": "q201r", "topicId": "t01", "difficulty": 1, "remedialFor": "q201",
+      "stem": "A change in the good's own price causes...",
+      "choices": ["A shift of the demand curve", "A movement along the demand curve"],
+      "answer": 1, "explanation": "Own-price changes move you along the curve." },
+    { "id": "q202", "topicId": "t02", "difficulty": 2,
+      "stem": "If demand is elastic and a firm raises its price, total revenue will...",
+      "choices": ["Rise", "Fall", "Stay the same", "Cannot be determined"],
+      "answer": 1, "explanation": "Quantity falls proportionally more than price rises." }
+  ]
+}

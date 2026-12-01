@@ -1,0 +1,88 @@
+Question 1 (1 point) 
+(Chapter 1) When building, Compilation refers to the process which:
+Question 1 options:
+
+Takes in many source code files and combines them into one object code file
+ 
+Combines multiple libraries / object files into executable code
+ 
+Takes in one source code file and outputs one object file
+ 
+Takes in source code and translates this into executable code
+Question 2 (1 point) 
+What decimal value is stored in variable x after the following code is executed?
+
+int x = 0b11101;
+Question 2 options:
+
+23
+ 
+21
+ 
+29
+ 
+28
+ 
+31
+Question 3 (1 point) 
+Which of the following octal literals could replace ??? so that x == y is true?
+
+int x = 227;
+int y = ???;
+Question 3 options:
+
+0243
+ 
+011100011
+ 
+0343
+ 
+0227
+ 
+343
+Question 4 (1 point) 
+Which of the following octal literals could replace ??? so that x == y is true?
+
+int x = 0xD6;
+int y = ???;
+Question 4 options:
+
+0336
+ 
+0623
+ 
+0326
+ 
+0654
+ 
+0306
+Question 5 (1 point) 
+The table below shows memory after the following code is executed. Each row is one byte, shown in hexadecimal, with the most significant byte at the lowest address.
+
+int b = 0x314DB51B;
+int *pb = &b;
+Address	Value	Variable
+0x7ffe41882144	31	b
+0x7ffe41882145	4D	b
+0x7ffe41882146	B5	b
+0x7ffe41882147	1B	b
+0x7ffe41882148	00	pb
+0x7ffe41882149	00	pb
+0x7ffe4188214a	7F	pb
+0x7ffe4188214b	FE	pb
+0x7ffe4188214c	41	pb
+0x7ffe4188214d	88	pb
+0x7ffe4188214e	21	pb
+0x7ffe4188214f	44	pb
+What is the value of the expression &b?
+Question 5 options:
+
+0x1BB54D31
+ 
+0x7ffe41882144
+ 
+0x7ffe41882148
+ 
+0x31
+ 
+0x314DB51B

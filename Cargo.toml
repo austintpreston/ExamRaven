@@ -1,0 +1,23 @@
+[package]
+name = "examprep"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+eframe = "0.31"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = { version = "2", features = ["json"] }
+zip = { version = "2", default-features = false, features = ["deflate"] }
+pdf-extract = "0.9"
+
+[profile.release]
+opt-level = 3
+lto = true
+
+# Used by `cargo bundle --release` to make a double-clickable macOS .app
+[package.metadata.bundle]
+name = "ExamPrep"
+identifier = "com.local.examprep"
+short_description = "Adaptive final exam study app"
+category = "public.app-category.education"
