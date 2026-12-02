@@ -46,6 +46,7 @@ pub enum JobMsg {
     },
     Coach(String),
     Models(Result<Vec<String>, String>),
+    Folder(std::path::PathBuf),
     Finished(JobKind),
     Failed(JobKind, String),
 }

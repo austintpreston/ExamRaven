@@ -1,61 +1,51 @@
-# ExamPrep (native Rust, macOS) with a local, adaptive AI
+# ExamRaven
 
-Reads your course folder, builds a study bank with a local Ollama model, and keeps adapting
-to how you perform. Nothing leaves your Mac.
+Adaptive final-exam study app for macOS, written in Rust, with a **local AI** (Ollama).
+Bring your own course materials: ExamRaven reads them on your Mac, builds lessons, flashcards and practice
+exams that match your professor, and adapts to how you perform. Nothing leaves your computer.
 
-## One-time setup
+## Install
 ```bash
 # 1. Local AI
-brew install ollama            # or download from ollama.com
-ollama pull llama3.1:8b        # ~5 GB; any chat model works
+brew install ollama
+ollama pull llama3.1:8b
 
-# 2. Build the app
+# 2. Build the app (Rust + Xcode command line tools required)
 xcode-select --install
-curl https://sh.rustup.rs -sSf | sh   # then restart Terminal
+curl https://sh.rustup.rs -sSf | sh        # then restart Terminal
 cargo install cargo-bundle
-cargo bundle --release         # -> target/release/bundle/osx/ExamPrep.app  (drag to Applications)
+cargo bundle --release                     # -> target/release/bundle/osx/ExamRaven.app (+ .dmg)
+cp -R target/release/bundle/osx/ExamRaven.app /Applications/
 ```
-Launch the app, open **Settings**, paste (or drag in) your content folder, click **Save and close**.
+If the icon looks blank right after installing, run `touch /Applications/ExamRaven.app && killall Dock`.
 
-## Folder rules (top-level folder name decides the role)
-| Folder name contains | Role |
-|---|---|
-| `quiz` / `exam` | Format: the AI learns your professor's question style, wording and traps |
-| `text` / `book` / `reading` | Supplementary: only the excerpts that best match each lecture topic are used, for "deep dive" notes |
-| anything else (Lecture Notes, Lectures...) | Main content: topics, flashcards, practice questions |
+## First run
+Open ExamRaven and follow the checklist on Home:
+1. **Choose your course folder** (or drag it onto the window). It should contain subfolders whose names include
+   `Lecture`, `Quiz` and `Textbook`. This folder is yours and is never part of this repository.
+2. **Connect the local AI** (Ollama running with a model pulled).
+3. **Scan your files** (offline, no AI time).
+4. **Build your study bank.** The first build takes a while and saves as it goes.
 
-Supported files: `.pdf` (text-based), `.docx`, `.pptx`, `.txt`, `.md`. Scanned/image-only PDFs are skipped (run OCR first).
-
-## How the course agent works
-The app is a retrieval-based agent specialised to your course. Nothing is generated from a file in isolation.
-
-1. **Scan (offline, no AI):** every file is read, split into passages and indexed (local BM25 search). Administrative
-   files (syllabus, schedule, grading, policies...) are excluded by name, and administrative *passages* inside any lecture
-   file (office hours, late policy, attendance...) are dropped. They never enter the index.
-2. **Learn the professor:** past quizzes are analysed for question style, traps, and which topics get tested.
-3. **Map the course:** only *lecture* passages can create topics, and the model must confirm each passage is examinable.
-   Topic weight = how much class time it got (number of lecture passages) + how many quizzes test it.
-4. **Synthesize per topic:** for each topic the agent retrieves evidence from all three sources
-   (lecture = authoritative, quizzes = how it's tested, textbook = depth) and writes the mini-lesson, flashcards and
-   practice questions from that evidence only. Each item keeps a **Source:** citation. A topic with nothing examinable is dropped.
-5. **Adapt:** your answers update mastery/trend per topic; new questions target your weak topics and the exact wrong
-   choices you made, again built from retrieved evidence.
-
-**You stay in control** (Course screen): see exactly which files and passages were used, include/exclude any file, change its
-role, remove a topic, and press **X** on any card or question to say "not exam material". Those choices are remembered and
-survive re-syncs.
-
-**Ask the course** answers questions using only your materials, with citations.
-
-**First run:** the first scan of a folder is offline-only so you can review scope before any AI time is spent.
-Then press **Sync content** (or Build study bank) to generate. After that, new or changed files sync automatically.
+## How it works
+- **Scan:** files are split into passages and indexed locally (BM25). Syllabus/schedule/grading files and
+  administrative passages are filtered out. Review or override everything on the **Course** screen.
+- **Quizzes** teach the app your professor's question style and what gets tested.
+- **Lectures** define the topics; topic weight comes from class time and quiz coverage.
+- **Textbook** adds depth where it matches a lecture topic.
+- Every flashcard and question is generated from retrieved lecture + quiz + textbook evidence and shows its source.
+- **Adaptive:** mastery, accuracy and trend per topic; new questions target your weak topics and your actual mistakes.
+- **Ask the course:** Q&A grounded only in your materials, with citations.
+- New or changed files sync automatically; deleted files are removed. If the folder disappears, nothing is deleted.
 
 ## Keys
-Flashcards: Space flip, 1-4 rate. Exam: 1-6 choose, Enter continue. X = "not exam material". Esc exits any session.
+Flashcards: `Space` flip, `1`-`4` Again/Hard/Good/Easy. Exam: `1`-`6` choose, `Enter` continue.
+`X` = "not exam material". `Esc` leaves a session.
 
 ## Your data
-`~/Library/Application Support/ExamPrep/` (bank, progress, manifest, settings). It is separate from the
-content folder and from the app, so rebuilding or pulling updates never wipes progress.
+`~/Library/Application Support/ExamRaven/` (bank, index, progress, settings). Separate from the app and from your
+course folder, so updating never wipes it. Upgrading from v1.0 (ExamPrep) migrates your data automatically.
 
-## Updating the app itself
-`git pull && cargo bundle --release`, then replace the .app. Progress is untouched.
+## Development
+`cargo run` · `cargo test` · `cargo clippy --all-targets -- -D warnings`.
+Regenerate the icon with `python3 tools/make_icon.py` (needs Pillow).

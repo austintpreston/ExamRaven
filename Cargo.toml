@@ -1,6 +1,6 @@
 [package]
-name = "examprep"
-version = "0.1.0"
+name = "examraven"
+version = "1.1.0"
 edition = "2021"
 
 [dependencies]
@@ -10,14 +10,17 @@ serde_json = "1"
 ureq = { version = "2", features = ["json"] }
 zip = { version = "2", default-features = false, features = ["deflate"] }
 pdf-extract = "0.9"
+ab_glyph = "0.2"
 
 [profile.release]
 opt-level = 3
 lto = true
 
-# Used by `cargo bundle --release` to make a double-clickable macOS .app
+# Used by `cargo bundle --release` to make the double-clickable macOS ExamRaven.app and .dmg
 [package.metadata.bundle]
-name = "ExamPrep"
-identifier = "com.local.examprep"
-short_description = "Adaptive final exam study app"
+name = "ExamRaven"
+identifier = "com.examraven.app"
+icon = ["assets/icon.icns"]
+version = "1.1.0"
+short_description = "Adaptive final exam study app with a local AI"
 category = "public.app-category.education"

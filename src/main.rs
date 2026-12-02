@@ -3,6 +3,8 @@ mod ingest;
 mod model;
 mod ollama;
 mod rag;
+mod theme;
+mod ui;
 
 use ai::{GenReq, JobKind, JobMsg, Tx};
 use eframe::egui::{self, Color32, RichText};
@@ -22,6 +24,7 @@ struct CardSession {
     queue: VecDeque<String>,
     revealed: bool,
     done: usize,
+    total: usize,
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -42,6 +45,7 @@ struct ExamSession {
     retried: HashSet<String>,
     correct: usize,
     answered: usize,
+    total: usize,
 }
 
 struct Turn {
@@ -58,6 +62,7 @@ struct AskState {
 
 enum Screen {
     Dashboard,
+    Topics,
     Settings,
     Course,
     Ask(AskState),
@@ -95,13 +100,24 @@ struct App {
     started_sync: bool,
     last_fp: u64,
     last_poll: Instant,
+    logo: Option<egui::TextureHandle>,
 }
 
 fn data_dir() -> PathBuf {
-    let base = std::env::var("HOME")
-        .map(|h| PathBuf::from(h).join("Library/Application Support/ExamPrep"))
-        .unwrap_or_else(|_| PathBuf::from("data"));
-    let _ = std::fs::create_dir_all(&base);
+    let Ok(home) = std::env::var("HOME") else {
+        return PathBuf::from("data");
+    };
+    let base = PathBuf::from(&home).join("Library/Application Support/ExamRaven");
+    let old = PathBuf::from(&home).join("Library/Application Support/ExamPrep");
+    if !base.exists() {
+        let _ = std::fs::create_dir_all(&base);
+        // v1.0 was called ExamPrep: carry progress, bank and settings over once.
+        if let Ok(rd) = std::fs::read_dir(&old) {
+            for e in rd.flatten() {
+                let _ = std::fs::copy(e.path(), base.join(e.file_name()));
+            }
+        }
+    }
     base
 }
 
@@ -117,11 +133,18 @@ fn write_json<T: serde::Serialize>(p: &Path, v: &T) {
 
 impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        cc.egui_ctx.set_visuals(egui::Visuals::dark());
-        cc.egui_ctx.style_mut(|s| {
-            s.spacing.item_spacing = egui::vec2(10.0, 10.0);
-            s.spacing.button_padding = egui::vec2(14.0, 8.0);
-        });
+        theme::apply(&cc.egui_ctx);
+        theme::fonts(&cc.egui_ctx);
+        let logo = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon_256.png"))
+            .ok()
+            .map(|i| {
+                let img = egui::ColorImage::from_rgba_unmultiplied(
+                    [i.width as usize, i.height as usize],
+                    &i.rgba,
+                );
+                cc.egui_ctx
+                    .load_texture("logo", img, egui::TextureOptions::LINEAR)
+            });
         let dir = data_dir();
         let (stx, rx) = mpsc::channel();
         let mut app = App {
@@ -151,11 +174,15 @@ impl App {
             started_sync: false,
             last_fp: 0,
             last_poll: Instant::now(),
+            logo,
         };
         if app.manifest.version != PIPELINE_VERSION {
             app.wipe_derived(); // older versions generated material from everything; rebuild with the filtered pipeline
         }
         app.probe();
+        if let Ok(start) = std::env::var("EXAMRAVEN_START") {
+            app.dev_start(&start); // developer hook used for screenshots
+        }
         app
     }
 
@@ -455,6 +482,7 @@ impl App {
                     self.coach_busy = false;
                 }
                 JobMsg::Models(r) => self.ollama = Some(r),
+                JobMsg::Folder(p) => self.set_content_dir(&p),
                 JobMsg::Finished(k) => {
                     if matches!(k, JobKind::Sync | JobKind::Generate) {
                         self.bank_job = false;
@@ -574,9 +602,68 @@ impl App {
 
     // Round-robin across topics (weakest first). Within a topic: unseen questions first, then closest to your target difficulty.
     fn build_exam(&self, n: usize) -> Vec<String> {
+        self.build_exam_for(n, None)
+    }
+
+    fn build_topic_cards(&self, topic_id: &str) -> Vec<String> {
+        self.bank
+            .cards
+            .iter()
+            .filter(|c| c.topic_id == topic_id)
+            .map(|c| c.id.clone())
+            .collect()
+    }
+
+    fn new_cards(&self, title: &str, ids: Vec<String>) -> CardSession {
+        CardSession {
+            title: title.into(),
+            total: ids.len(),
+            queue: ids.into(),
+            revealed: false,
+            done: 0,
+        }
+    }
+
+    fn new_exam(&self, ids: Vec<String>) -> ExamSession {
+        ExamSession {
+            total: ids.len(),
+            queue: ids.into(),
+            current: None,
+            picked: None,
+            stage: Stage::Ask,
+            last_ok: false,
+            remedial: false,
+            pending_remedial: None,
+            retried: HashSet::new(),
+            correct: 0,
+            answered: 0,
+        }
+    }
+
+    fn pick_folder(&self) {
+        let tx = self.tx.clone();
+        std::thread::spawn(move || match choose_folder() {
+            Some(p) => tx.send(JobMsg::Folder(p)),
+            None => tx.log("No folder chosen. You can also drag a folder onto the window."),
+        });
+    }
+
+    fn set_content_dir(&mut self, p: &Path) {
+        self.settings.content_dir = p.to_string_lossy().trim_end_matches('/').to_string();
+        self.save_settings();
+        self.started_sync = false; // triggers an offline scan of the new folder
+        self.status = String::new();
+        self.push_log(format!("Course folder: {}", self.settings.content_dir));
+    }
+
+    fn build_exam_for(&self, n: usize, only: Option<&str>) -> Vec<String> {
         let seen = self.seen_map();
         let mut groups: Vec<Vec<&Question>> = Vec::new();
-        for t in self.ranked() {
+        for t in self
+            .ranked()
+            .into_iter()
+            .filter(|t| only.is_none_or(|o| o == t.id))
+        {
             let m = self.progress.mastery_of(&t.id);
             let target: i32 = if m < 35.0 {
                 1
@@ -642,825 +729,13 @@ impl App {
             .unwrap_or(0);
         let m = self.progress.mastery_of(&t.id);
         if attempts == 0 {
-            ("not started", Color32::GRAY)
+            ("Not started", theme::TEXT_DIM)
         } else if m < 40.0 {
-            ("shaky", Color32::from_rgb(235, 140, 60))
+            ("Shaky", theme::WARN)
         } else if m < 70.0 {
-            ("getting there", Color32::from_rgb(230, 200, 70))
+            ("Getting there", theme::INFO)
         } else {
-            ("solid", Color32::LIGHT_GREEN)
-        }
-    }
-
-    // ---------- screens ----------
-
-    fn dashboard(&mut self, ui: &mut egui::Ui, next: &mut Option<Screen>) {
-        ui.horizontal(|ui| {
-            let title = if self.bank.course.is_empty() {
-                "Final Exam Prep".to_string()
-            } else {
-                self.bank.course.clone()
-            };
-            ui.heading(RichText::new(title).size(26.0));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                match &self.ollama {
-                    Some(Ok(_)) => ui.colored_label(
-                        Color32::LIGHT_GREEN,
-                        format!("AI online: {}", self.settings.model),
-                    ),
-                    Some(Err(_)) => {
-                        ui.colored_label(Color32::LIGHT_RED, "AI offline (see Settings)")
-                    }
-                    None => ui.label("AI: checking..."),
-                };
-            });
-        });
-
-        if self.bank.topics.is_empty() {
-            ui.label("No study material yet. Open Settings, point the app at your content folder, and it will build your study bank with the local AI.");
-        } else {
-            let due = self.build_card_queue(usize::MAX, None, false).len();
-            ui.horizontal(|ui| {
-                if ui.button(format!("Study due cards ({due})")).clicked() {
-                    let q = self.build_card_queue(30, None, false);
-                    if q.is_empty() {
-                        self.status = "No cards due. Try a practice exam.".into();
-                    } else {
-                        *next = Some(Screen::Cards(CardSession {
-                            title: "Due cards".into(),
-                            queue: q.into(),
-                            revealed: false,
-                            done: 0,
-                        }));
-                    }
-                }
-                if ui.button("Weakest Links (5 min)").clicked() {
-                    let q = self.build_card_queue(10, Some(3), true);
-                    if q.is_empty() {
-                        self.status = "No cards found for your weakest topics.".into();
-                    } else {
-                        *next = Some(Screen::Cards(CardSession {
-                            title: "Weakest Links".into(),
-                            queue: q.into(),
-                            revealed: false,
-                            done: 0,
-                        }));
-                    }
-                }
-                if ui.button("Practice exam").clicked() {
-                    let q = self.build_exam(10);
-                    if q.is_empty() {
-                        self.status = "No multiple-choice questions in the bank yet.".into();
-                    } else {
-                        *next = Some(Screen::Exam(ExamSession {
-                            queue: q.into(),
-                            current: None,
-                            picked: None,
-                            stage: Stage::Ask,
-                            last_ok: false,
-                            remedial: false,
-                            pending_remedial: None,
-                            retried: HashSet::new(),
-                            correct: 0,
-                            answered: 0,
-                        }));
-                    }
-                }
-            });
-        }
-
-        ui.horizontal(|ui| {
-            let idle = !self.bank_job;
-            if ui
-                .add_enabled(
-                    idle,
-                    egui::Button::new(if idle { "Sync content" } else { "Working..." }),
-                )
-                .clicked()
-            {
-                self.started_sync = true;
-                self.start_sync(true);
-            }
-            if ui
-                .add_enabled(
-                    idle && self.ai_ready() && !self.bank.topics.is_empty(),
-                    egui::Button::new("New questions for weak topics"),
-                )
-                .clicked()
-            {
-                self.start_generate(true);
-            }
-            if ui
-                .add_enabled(
-                    !self.coach_busy && self.ai_ready() && !self.bank.topics.is_empty(),
-                    egui::Button::new("Coach report"),
-                )
-                .clicked()
-            {
-                self.start_coach();
-            }
-            if ui
-                .add_enabled(
-                    self.index.len() > 0 && self.ai_ready(),
-                    egui::Button::new("Ask the course"),
-                )
-                .clicked()
-            {
-                *next = Some(Screen::Ask(AskState::default()));
-            }
-            if ui.button("Course").clicked() {
-                *next = Some(Screen::Course);
-            }
-            if ui.button("Settings").clicked() {
-                *next = Some(Screen::Settings);
-            }
-            if self.bank_job || self.coach_busy {
-                ui.spinner();
-            }
-        });
-
-        if !self.manifest.files.is_empty() && self.bank.topics.is_empty() && !self.bank_job {
-            ui.colored_label(Color32::from_rgb(230, 200, 70), "Your files are scanned. Open Course to review what's included, then press Sync content to build your study bank.");
-        }
-        if !self.status.is_empty() {
-            ui.colored_label(Color32::LIGHT_BLUE, &self.status);
-        }
-        if self.coach_busy || !self.coach.is_empty() {
-            egui::Frame::group(ui.style()).show(ui, |ui| {
-                ui.label(RichText::new("Coach").strong());
-                if self.coach_busy {
-                    ui.label("Reviewing your performance...");
-                } else {
-                    ui.label(&self.coach);
-                }
-            });
-        }
-        if !self.logs.is_empty() {
-            ui.collapsing("Activity", |ui| {
-                for l in self.logs.iter().rev().take(10) {
-                    ui.small(l);
-                }
-            });
-        }
-
-        ui.separator();
-        ui.label(RichText::new("Topics (highest priority first)").strong());
-        egui::ScrollArea::vertical()
-            .max_height((ui.available_height() - 60.0).max(120.0))
-            .show(ui, |ui| {
-                for t in self.ranked() {
-                    let m = self.progress.mastery_of(&t.id);
-                    let cards: Vec<&Card> = self
-                        .bank
-                        .cards
-                        .iter()
-                        .filter(|c| c.topic_id == t.id)
-                        .collect();
-                    let due = cards.iter().filter(|c| self.card_due(c)).count();
-                    let nq = self
-                        .bank
-                        .questions
-                        .iter()
-                        .filter(|q| q.topic_id == t.id)
-                        .count();
-                    let (label, col) = self.understanding(&t);
-                    let trend = self.progress.trend(&t.id).map(|d| {
-                        if d > 0.2 {
-                            ("improving", Color32::LIGHT_GREEN)
-                        } else if d < -0.2 {
-                            ("slipping", Color32::LIGHT_RED)
-                        } else {
-                            ("steady", Color32::GRAY)
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        ui.add_sized([230.0, 20.0], egui::Label::new(&t.title).truncate());
-                        ui.add(
-                            egui::ProgressBar::new(m / 100.0)
-                                .desired_width(140.0)
-                                .text(format!("{m:.0}%")),
-                        );
-                        ui.add_sized(
-                            [95.0, 20.0],
-                            egui::Label::new(RichText::new(label).color(col)),
-                        );
-                        if let Some((txt, c)) = trend {
-                            ui.add_sized(
-                                [70.0, 20.0],
-                                egui::Label::new(RichText::new(txt).color(c)),
-                            );
-                        }
-                        ui.small(format!(
-                            "L{} Q{} | {} cards ({} due) | {} questions",
-                            t.weight.lecture,
-                            t.weight.quiz,
-                            cards.len(),
-                            due,
-                            nq
-                        ));
-                    });
-                }
-            });
-    }
-
-    fn course_screen(&mut self, ui: &mut egui::Ui, next: &mut Option<Screen>) {
-        ui.horizontal(|ui| {
-            ui.heading("Course scope");
-            if ui.button("Back").clicked() {
-                *next = Some(Screen::Dashboard);
-            }
-        });
-        ui.label("Lectures decide what is examinable. Quizzes show how it is tested. The textbook adds depth. Administrative text (syllabus, schedule, grading) is filtered out automatically; override anything below.");
-        ui.horizontal(|ui| {
-            if ui
-                .add_enabled(!self.bank_job, egui::Button::new("Scan files (no AI)"))
-                .clicked()
-            {
-                self.started_sync = true;
-                self.start_sync(false);
-            }
-            if ui
-                .add_enabled(
-                    !self.bank_job && self.ai_ready(),
-                    egui::Button::new("Build study bank (AI)"),
-                )
-                .clicked()
-            {
-                self.started_sync = true;
-                self.start_sync(true);
-            }
-            if ui
-                .add_enabled(!self.bank_job, egui::Button::new("Rebuild everything"))
-                .clicked()
-            {
-                self.wipe_derived();
-                self.started_sync = true;
-                self.start_sync(self.ai_ready());
-            }
-            if self.bank_job {
-                ui.spinner();
-            }
-        });
-        if !self.status.is_empty() {
-            ui.colored_label(Color32::LIGHT_BLUE, &self.status);
-        }
-        ui.separator();
-        ui.label(RichText::new(format!("Files ({} passages indexed)", self.index.len())).strong());
-        let mut rels: Vec<String> = self.manifest.files.keys().cloned().collect();
-        rels.sort();
-        let mut changed = false;
-        egui::ScrollArea::vertical()
-            .id_salt("files")
-            .max_height(260.0)
-            .show(ui, |ui| {
-                for rel in rels {
-                    let Some(entry) = self.manifest.files.get(&rel).cloned() else {
-                        continue;
-                    };
-                    let (role, include, _) = effective(&rel, &self.settings.rules);
-                    let (mut role_now, mut inc) = (role, include);
-                    ui.horizontal(|ui| {
-                        ui.add_sized([300.0, 20.0], egui::Label::new(&rel).truncate());
-                        egui::ComboBox::from_id_salt(("role", &rel))
-                            .selected_text(role.name())
-                            .width(90.0)
-                            .show_ui(ui, |ui| {
-                                for r in [Role::Lecture, Role::Quiz, Role::Textbook] {
-                                    ui.selectable_value(&mut role_now, r, r.name());
-                                }
-                            });
-                        ui.checkbox(&mut inc, "include");
-                        let status = if !entry.note.is_empty() {
-                            entry.note.clone()
-                        } else {
-                            format!(
-                                "{} passages used, {} skipped as admin{}",
-                                entry.chunks,
-                                entry.skipped,
-                                if entry.analyzed {
-                                    ""
-                                } else {
-                                    " (not built yet)"
-                                }
-                            )
-                        };
-                        ui.small(status);
-                    });
-                    if role_now != role || inc != include {
-                        let rule = self.settings.rules.entry(rel.clone()).or_default();
-                        rule.role = Some(role_now.name().to_string());
-                        rule.include = Some(inc);
-                        changed = true;
-                    }
-                }
-            });
-        if changed {
-            self.save_settings();
-            self.status = "Scope changed. Press Build study bank to apply it.".into();
-        }
-        ui.separator();
-        ui.label(RichText::new("Topics").strong());
-        let mut remove: Option<String> = None;
-        egui::ScrollArea::vertical()
-            .id_salt("topics")
-            .max_height(220.0)
-            .show(ui, |ui| {
-                for t in self.ranked() {
-                    let nc = self
-                        .bank
-                        .cards
-                        .iter()
-                        .filter(|c| c.topic_id == t.id)
-                        .count();
-                    let nq = self
-                        .bank
-                        .questions
-                        .iter()
-                        .filter(|q| q.topic_id == t.id)
-                        .count();
-                    ui.horizontal(|ui| {
-                        ui.add_sized([280.0, 20.0], egui::Label::new(&t.title).truncate());
-                        ui.small(format!(
-                            "L{} Q{} | {} passages | {} cards | {} questions",
-                            t.weight.lecture,
-                            t.weight.quiz,
-                            t.evidence.len(),
-                            nc,
-                            nq
-                        ));
-                        if ui.small_button("Remove").clicked() {
-                            remove = Some(t.id.clone());
-                        }
-                    });
-                }
-            });
-        if let Some(id) = remove {
-            self.bank.remove_topic(&id);
-            self.settings.excluded_topics.push(id);
-            self.save();
-            self.save_settings();
-        }
-        if !self.settings.excluded_topics.is_empty() {
-            ui.horizontal(|ui| {
-                ui.small(format!(
-                    "{} removed topics stay blocked.",
-                    self.settings.excluded_topics.len()
-                ));
-                if ui.small_button("Restore them").clicked() {
-                    self.settings.excluded_topics.clear();
-                    self.save_settings();
-                }
-            });
-        }
-    }
-
-    fn ask_screen(&mut self, ui: &mut egui::Ui, s: &mut AskState, next: &mut Option<Screen>) {
-        ui.horizontal(|ui| {
-            ui.heading("Ask the course");
-            if ui.button("Back").clicked() {
-                *next = Some(Screen::Dashboard);
-            }
-        });
-        ui.small(
-            "Answers come only from your lecture notes, past quizzes and textbook, with sources.",
-        );
-        let r = ui.add(
-            egui::TextEdit::singleline(&mut s.input)
-                .desired_width(640.0)
-                .hint_text("Ask anything about the course, then press Enter"),
-        );
-        let busy = s.turns.last().map(|t| t.a.is_none()).unwrap_or(false);
-        if r.lost_focus()
-            && ui.input(|i| i.key_pressed(egui::Key::Enter))
-            && !s.input.trim().is_empty()
-            && !busy
-        {
-            let q = s.input.trim().to_string();
-            s.input.clear();
-            s.turns.push(Turn {
-                q: q.clone(),
-                a: None,
-                sources: vec![],
-            });
-            self.start_ask(q);
-            r.request_focus();
-        }
-        egui::ScrollArea::vertical()
-            .stick_to_bottom(true)
-            .show(ui, |ui| {
-                for t in &s.turns {
-                    ui.label(RichText::new(&t.q).strong());
-                    match &t.a {
-                        Some(a) => {
-                            ui.label(a);
-                            if !t.sources.is_empty() {
-                                ui.small(format!("Sources: {}", t.sources.join(", ")));
-                            }
-                        }
-                        None => {
-                            ui.horizontal(|ui| {
-                                ui.spinner();
-                                ui.label("Searching your materials...");
-                            });
-                        }
-                    }
-                    ui.separator();
-                }
-            });
-    }
-
-    fn settings_screen(&mut self, ui: &mut egui::Ui, next: &mut Option<Screen>) {
-        ui.heading("Settings");
-        ui.label("Content folder (the folder containing your Lecture Notes, Quizzes and Textbook subfolders). You can also drag the folder onto this window.");
-        ui.add(
-            egui::TextEdit::singleline(&mut self.settings.content_dir)
-                .desired_width(560.0)
-                .hint_text("/Users/you/Classes/MyCourse"),
-        );
-        ui.checkbox(
-            &mut self.settings.auto_sync,
-            "Auto-sync: on launch and whenever files in the folder change",
-        );
-        ui.checkbox(
-            &mut self.settings.git_pull,
-            "Run `git pull` in the content folder before each sync",
-        );
-        ui.separator();
-        ui.label(RichText::new("Local AI (Ollama)").strong());
-        ui.horizontal(|ui| {
-            ui.label("URL");
-            ui.add(egui::TextEdit::singleline(&mut self.settings.ollama_url).desired_width(260.0));
-            ui.label("Model");
-            ui.add(egui::TextEdit::singleline(&mut self.settings.model).desired_width(180.0));
-        });
-        if let Some(Ok(list)) = &self.ollama {
-            egui::ComboBox::from_label("Installed models")
-                .selected_text(&self.settings.model)
-                .show_ui(ui, |ui| {
-                    for m in list {
-                        ui.selectable_value(&mut self.settings.model, m.clone(), m);
-                    }
-                });
-            if !list.contains(&self.settings.model) {
-                ui.colored_label(
-                    Color32::from_rgb(235, 140, 60),
-                    format!(
-                        "'{}' isn't installed. Run in Terminal:  ollama pull {}",
-                        self.settings.model, self.settings.model
-                    ),
-                );
-            } else {
-                ui.colored_label(Color32::LIGHT_GREEN, "Connected.");
-            }
-        } else if let Some(Err(e)) = &self.ollama {
-            ui.colored_label(Color32::LIGHT_RED, e);
-        }
-        ui.small("First-time setup: install Ollama from ollama.com, then run  ollama pull llama3.1:8b  in Terminal.");
-        ui.horizontal(|ui| {
-            if ui.button("Test connection").clicked() {
-                self.ollama = None;
-                self.probe();
-            }
-            if ui.button("Save and close").clicked() {
-                self.save_settings();
-                self.started_sync = false;
-                self.probe();
-                *next = Some(Screen::Dashboard);
-            }
-        });
-        ui.separator();
-        ui.small(format!("Your progress and study bank live in {} (outside the content folder, so pulling or rebuilding never wipes them).", self.dir.display()));
-    }
-
-    fn cards_screen(
-        &mut self,
-        ui: &mut egui::Ui,
-        s: &mut CardSession,
-        k: &Keys,
-        next: &mut Option<Screen>,
-    ) {
-        ui.horizontal(|ui| {
-            ui.heading(&s.title);
-            ui.label(format!("{} done, {} left", s.done, s.queue.len()));
-            if ui.button("Exit (Esc)").clicked() {
-                *next = Some(Screen::Dashboard);
-            }
-        });
-        if k.esc {
-            *next = Some(Screen::Dashboard);
-            return;
-        }
-        let card = s
-            .queue
-            .front()
-            .and_then(|id| self.bank.cards.iter().find(|c| &c.id == id))
-            .cloned();
-        let Some(card) = card else {
-            ui.add_space(30.0);
-            ui.label(RichText::new("Session complete.").size(22.0));
-            if ui.button("Back to dashboard").clicked() || k.enter {
-                *next = Some(Screen::Dashboard);
-            }
-            return;
-        };
-        let topic = self
-            .bank
-            .topics
-            .iter()
-            .find(|t| t.id == card.topic_id)
-            .map(|t| t.title.clone())
-            .unwrap_or_default();
-        ui.label(RichText::new(topic).weak());
-        ui.add_space(20.0);
-        ui.label(RichText::new(&card.front).size(24.0));
-        let mut block = k.x;
-        if ui.small_button("Not exam material (X)").clicked() {
-            block = true;
-        }
-        if block {
-            self.settings.blocked.push(card.id.clone());
-            self.bank.cards.retain(|c| c.id != card.id);
-            self.save();
-            self.save_settings();
-            s.queue.pop_front();
-            s.revealed = false;
-            return;
-        }
-        if !s.revealed {
-            ui.add_space(20.0);
-            if ui.button("Show answer (Space)").clicked() || k.space || k.enter {
-                s.revealed = true;
-            }
-            return;
-        }
-        ui.separator();
-        ui.label(
-            RichText::new(&card.back)
-                .size(20.0)
-                .color(Color32::LIGHT_GREEN),
-        );
-        if !card.cite.is_empty() {
-            ui.small(format!("Source: {}", card.cite));
-        }
-        ui.add_space(16.0);
-        let mut rating = k.num.filter(|n| *n < 4);
-        ui.horizontal(|ui| {
-            for (i, name) in ["Again", "Hard", "Good", "Easy"].iter().enumerate() {
-                if ui.button(format!("{} {}", i + 1, name)).clicked() {
-                    rating = Some(i);
-                }
-            }
-        });
-        if let Some(r) = rating {
-            let again = self.progress.rate_card(&card, r);
-            self.save();
-            s.queue.pop_front();
-            if again {
-                s.queue.push_back(card.id.clone());
-            } else {
-                s.done += 1;
-            }
-            s.revealed = false;
-        }
-    }
-
-    fn exam_screen(
-        &mut self,
-        ui: &mut egui::Ui,
-        s: &mut ExamSession,
-        k: &Keys,
-        next: &mut Option<Screen>,
-    ) {
-        if k.esc {
-            *next = Some(Screen::Dashboard);
-            return;
-        }
-        if s.current.is_none() {
-            match s.queue.pop_front() {
-                Some(id) => {
-                    s.remedial = s.pending_remedial.as_deref() == Some(id.as_str());
-                    if s.remedial {
-                        s.pending_remedial = None;
-                    }
-                    s.current = Some(id);
-                    s.picked = None;
-                    s.stage = Stage::Ask;
-                    self.explain = None;
-                }
-                None => {
-                    ui.heading("Exam finished");
-                    ui.label(
-                        RichText::new(format!("{} / {} correct", s.correct, s.answered)).size(24.0),
-                    );
-                    if ui.button("Back to dashboard").clicked() || k.enter {
-                        *next = Some(Screen::Dashboard);
-                    }
-                    return;
-                }
-            }
-        }
-        let qid = s.current.clone().unwrap_or_default();
-        let Some(q) = self.bank.questions.iter().find(|q| q.id == qid).cloned() else {
-            s.current = None;
-            ui.ctx().request_repaint();
-            return;
-        };
-        let topic = self
-            .bank
-            .topics
-            .iter()
-            .find(|t| t.id == q.topic_id)
-            .cloned();
-
-        ui.horizontal(|ui| {
-            ui.heading(if s.remedial {
-                "Warm-up question (easier)"
-            } else {
-                "Practice exam"
-            });
-            ui.label(format!("{} left in queue", s.queue.len()));
-            if ui.button("Exit (Esc)").clicked() {
-                *next = Some(Screen::Dashboard);
-            }
-        });
-
-        if s.stage == Stage::Lesson {
-            let name = topic.as_ref().map(|t| t.title.clone()).unwrap_or_default();
-            ui.label(
-                RichText::new(format!("Quick lesson: {name}"))
-                    .size(22.0)
-                    .strong(),
-            );
-            if let Some(t) = &topic {
-                match &t.micro_lesson {
-                    Some(m) if !m.text.is_empty() => {
-                        ui.label(&m.text);
-                        if !m.source.is_empty() {
-                            ui.label(RichText::new(format!("Source: {}", m.source)).weak());
-                        }
-                    }
-                    _ => {
-                        ui.label(&t.summary);
-                    }
-                }
-                for p in &t.key_points {
-                    ui.label(format!("•  {p}"));
-                }
-                if !t.how_tested.is_empty() {
-                    ui.label(RichText::new("How your professor tests this").strong());
-                    ui.label(&t.how_tested);
-                }
-                if let Some(d) = t.deep_dive.first() {
-                    ui.label(RichText::new("From the textbook").strong());
-                    ui.label(&d.text);
-                }
-            }
-            let ex: Option<Option<String>> = self
-                .explain
-                .as_ref()
-                .filter(|(id, _)| *id == q.id)
-                .map(|(_, t)| t.clone());
-            match ex {
-                Some(Some(text)) => {
-                    egui::Frame::group(ui.style()).show(ui, |ui| ui.label(text));
-                }
-                Some(None) => {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label("Thinking...");
-                    });
-                }
-                None => {
-                    if ui
-                        .add_enabled(
-                            self.ai_ready(),
-                            egui::Button::new("Explain it differently (AI)"),
-                        )
-                        .clicked()
-                    {
-                        let picked = s
-                            .picked
-                            .and_then(|i| q.choices.get(i))
-                            .cloned()
-                            .unwrap_or_default();
-                        self.start_explain(&q, picked, topic.clone());
-                    }
-                }
-            }
-            ui.add_space(8.0);
-            if ui.button("Try an easier question (Enter)").clicked() || k.enter {
-                s.retried.insert(q.id.clone());
-                if let Some(r) = self.pick_remedial(&q, &s.queue) {
-                    s.queue.push_front(r.clone());
-                    s.pending_remedial = Some(r);
-                }
-                let pos = s.queue.len().min(4);
-                s.queue.insert(pos, q.id.clone());
-                s.current = None;
-            }
-            return;
-        }
-
-        ui.label(RichText::new(topic.as_ref().map(|t| t.title.clone()).unwrap_or_default()).weak());
-        ui.label(RichText::new(&q.stem).size(21.0));
-        ui.add_space(8.0);
-
-        let mut chosen: Option<usize> = None;
-        for (i, c) in q.choices.iter().enumerate() {
-            let fill = if s.stage == Stage::Feedback {
-                if i == q.answer {
-                    Color32::from_rgb(30, 110, 60)
-                } else if Some(i) == s.picked {
-                    Color32::from_rgb(140, 40, 40)
-                } else {
-                    Color32::from_gray(40)
-                }
-            } else {
-                Color32::from_gray(50)
-            };
-            let btn = egui::Button::new(RichText::new(format!("{}   {}", i + 1, c)).size(16.0))
-                .fill(fill)
-                .min_size(egui::vec2(ui.available_width(), 38.0));
-            if ui.add(btn).clicked() && s.stage == Stage::Ask {
-                chosen = Some(i);
-            }
-        }
-        if s.stage == Stage::Ask {
-            if let Some(n) = k.num {
-                if n < q.choices.len() {
-                    chosen = Some(n);
-                }
-            }
-        }
-        if let Some(i) = chosen {
-            let ok = i == q.answer;
-            s.picked = Some(i);
-            s.stage = Stage::Feedback;
-            s.last_ok = ok;
-            s.answered += 1;
-            if ok {
-                s.correct += 1;
-            }
-            self.progress.nudge(
-                &q.topic_id,
-                if ok {
-                    4.0 + 2.0 * q.difficulty as f32
-                } else {
-                    -8.0
-                },
-            );
-            self.progress.record(&q.topic_id, ok);
-            self.progress.add_attempt(Attempt {
-                qid: q.id.clone(),
-                correct: ok,
-                ts: now_secs(),
-            });
-            if !ok {
-                self.progress.add_miss(Miss {
-                    qid: q.id.clone(),
-                    topic: q.topic_id.clone(),
-                    stem: q.stem.clone(),
-                    picked: q.choices.get(i).cloned().unwrap_or_default(),
-                    correct: q.choices.get(q.answer).cloned().unwrap_or_default(),
-                    ts: now_secs(),
-                });
-            }
-            self.save();
-            return;
-        }
-
-        if s.stage == Stage::Feedback {
-            ui.add_space(6.0);
-            if s.last_ok {
-                ui.colored_label(Color32::LIGHT_GREEN, RichText::new("Correct").size(18.0));
-            } else {
-                ui.colored_label(Color32::LIGHT_RED, RichText::new("Not quite").size(18.0));
-            }
-            if !q.explanation.is_empty() {
-                ui.label(&q.explanation);
-            }
-            if !q.cite.is_empty() {
-                ui.small(format!("Source: {}", q.cite));
-            }
-            let mut block = k.x;
-            if ui.small_button("Not exam material (X)").clicked() {
-                block = true;
-            }
-            if block {
-                self.settings.blocked.push(q.id.clone());
-                self.bank.questions.retain(|x| x.id != q.id);
-                self.save();
-                self.save_settings();
-                s.current = None;
-                return;
-            }
-            if ui.button("Continue (Enter)").clicked() || k.enter {
-                if !s.last_ok && !s.remedial && !s.retried.contains(&q.id) {
-                    s.stage = Stage::Lesson;
-                } else {
-                    s.current = None;
-                }
-            }
+            ("Solid", theme::GOOD)
         }
     }
 }
@@ -1480,10 +755,7 @@ impl eframe::App for App {
         });
         for p in dropped {
             if p.is_dir() {
-                self.settings.content_dir = p.to_string_lossy().to_string();
-                self.save_settings();
-                self.started_sync = false;
-                self.status = format!("Content folder set to {}", self.settings.content_dir);
+                self.set_content_dir(&p);
             } else {
                 self.import(&p);
             }
@@ -1507,14 +779,33 @@ impl eframe::App for App {
 
         let mut screen = std::mem::replace(&mut self.screen, Screen::Dashboard);
         let mut next: Option<Screen> = None;
-        egui::CentralPanel::default().show(ctx, |ui| match &mut screen {
-            Screen::Dashboard => self.dashboard(ui, &mut next),
-            Screen::Settings => self.settings_screen(ui, &mut next),
-            Screen::Course => self.course_screen(ui, &mut next),
-            Screen::Ask(s) => self.ask_screen(ui, s, &mut next),
-            Screen::Cards(s) => self.cards_screen(ui, s, &keys, &mut next),
-            Screen::Exam(s) => self.exam_screen(ui, s, &keys, &mut next),
-        });
+        self.sidebar_panel(ctx, &screen, &mut next);
+        self.status_panel(ctx);
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::BG)
+                    .inner_margin(egui::Margin {
+                        left: 36,
+                        right: 36,
+                        top: 34,
+                        bottom: 20,
+                    }),
+            )
+            .show(ctx, |ui| match &mut screen {
+                Screen::Dashboard => self.home(ui, &mut next),
+                Screen::Topics => self.topics_screen(ui, &mut next),
+                Screen::Settings => self.settings_screen(ui),
+                Screen::Course => self.course_screen(ui, &mut next),
+                Screen::Ask(s) => self.ask_screen(ui, s),
+                Screen::Cards(s) => self.cards_screen(ui, s, &keys, &mut next),
+                Screen::Exam(s) => self.exam_screen(ui, s, &keys, &mut next),
+            });
+        if matches!(screen, Screen::Settings) && next.is_some() {
+            self.save_settings(); // settings apply when you leave the screen
+            self.started_sync = false;
+            self.probe();
+        }
         let finished_session = matches!(screen, Screen::Cards(_) | Screen::Exam(_))
             && matches!(next, Some(Screen::Dashboard));
         self.screen = next.unwrap_or(screen);
@@ -1524,15 +815,42 @@ impl eframe::App for App {
     }
 }
 
+/// Native macOS folder picker (via the system's own dialog). Returns None on cancel or on other platforms.
+fn choose_folder() -> Option<PathBuf> {
+    if !cfg!(target_os = "macos") {
+        return None;
+    }
+    let out = std::process::Command::new("osascript")
+        .args([
+            "-e",
+            "POSIX path of (choose folder with prompt \"Choose your course folder\")",
+        ])
+        .output()
+        .ok()?;
+    let p = String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .trim_end_matches('/')
+        .to_string();
+    (out.status.success() && !p.is_empty()).then(|| PathBuf::from(p))
+}
+
 fn main() -> eframe::Result<()> {
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_inner_size([1180.0, 780.0])
+        .with_min_inner_size([960.0, 640.0])
+        .with_title("ExamRaven")
+        .with_fullsize_content_view(true)
+        .with_title_shown(false)
+        .with_titlebar_shown(false);
+    if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon_256.png")) {
+        viewport = viewport.with_icon(icon);
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1040.0, 720.0])
-            .with_title("ExamPrep"),
+        viewport,
         ..Default::default()
     };
     eframe::run_native(
-        "ExamPrep",
+        "ExamRaven",
         options,
         Box::new(|cc| Ok(Box::new(App::new(cc)))),
     )

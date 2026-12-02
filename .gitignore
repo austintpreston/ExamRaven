@@ -1,2 +1,9 @@
 target/
 .DS_Store
+# Course materials are yours and stay out of the repo
+Course Documents/
+course/
+courses/
+*.pdf
+*.pptx
+*.docx

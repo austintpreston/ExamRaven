@@ -664,6 +664,11 @@ pub fn run_sync(tx: &Tx, c: SyncCtx) -> Result<(), String> {
     }
 
     let found = scan(&dir);
+    if found.is_empty() && !man.files.is_empty() {
+        // A renamed folder or an unplugged drive must never wipe the study bank.
+        tx.log("No course files found in the folder right now. Keeping your existing study bank.");
+        return Ok(());
+    }
     let mut plans: Vec<Plan> = Vec::new();
     for f in &found {
         let bytes = std::fs::read(&f.path).map_err(|e| format!("{}: {e}", f.rel))?;
@@ -1177,6 +1182,20 @@ mod tests {
             man.files["Lecture Notes/Syllabus.txt"].chunks > 0,
             "user override wins over the auto filter"
         );
+        // The folder disappears (renamed / drive unplugged): nothing is deleted.
+        let gone = std::env::temp_dir().join(format!("examraven-missing-{}", now_secs()));
+        std::fs::create_dir_all(&gone).unwrap();
+        let mut c = mk(&bank, &man, &idx, true);
+        c.dir = gone.clone();
+        run_sync(&tx, c).unwrap();
+        let removed = std::iter::from_fn(|| rx.try_recv().ok())
+            .filter(|m| matches!(m, JobMsg::FileRemoved(_)))
+            .count();
+        assert_eq!(
+            removed, 0,
+            "an empty or missing folder must not purge the bank"
+        );
+        let _ = std::fs::remove_dir_all(gone);
         let _ = std::fs::remove_dir_all(dir);
     }
 }
